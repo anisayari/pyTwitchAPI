@@ -115,12 +115,37 @@ Class Documentation:
 ********************
 """
 import requests
+import time
+from email.utils import parsedate_to_datetime
+from math import ceil
+from threading import Lock
 from typing import Union, List, Optional, Callable
 from .helper import build_url, TWITCH_API_BASE_URL, TWITCH_AUTH_BASE_URL, make_fields_datetime, build_scope, \
     fields_to_enum, enum_value_or_none, datetime_to_str, remove_none_values
-from datetime import datetime
+from datetime import datetime, timezone
 from logging import getLogger, Logger
 from .types import *
+
+
+def _quota_delay(headers):
+    """Return seconds until the later of a valid quota reset or Retry-After."""
+    now = time.time()
+    delays = []
+    reset = str(headers.get('Ratelimit-Reset', '')).strip()
+    retry = str(headers.get('Retry-After', '')).strip()
+    if reset.isdecimal() and len(reset) <= 16:
+        delays.append(int(reset) - now)
+    if retry.isdecimal() and len(retry) <= 16:
+        delays.append(int(retry))
+    elif retry:
+        try:
+            stamp = parsedate_to_datetime(retry)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            delays.append(stamp.timestamp() - now)
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return max(0, max(delays)) if delays else None
 
 
 class Twitch:
@@ -133,6 +158,7 @@ class Twitch:
     :param bool authenticate_app: If true, auto generate a app token on startup |default| :code:`True`
     :param list[~twitchAPI.types.AuthScope] target_app_auth_scope: AuthScope to use if :code:`authenticate_app` is True
             |default| :code:`None`
+    :var tuple request_timeout: Helix connect and read timeouts in seconds. Defaults to (5, 30).
     :var bool auto_refresh_auth: If set to true, auto refresh the auth token once it expires. |default| :code:`True`
     :var Callable[[str,str],None] user_auth_refresh_callback: If set, gets called whenever a user auth token gets
         refreshed. Parameter: Auth Token, Refresh Token |default| :code:`None`
@@ -164,6 +190,9 @@ class Twitch:
         self.app_id = app_id
         self.app_secret = app_secret
         self.__logger = getLogger('twitchAPI.twitch')
+        self.request_timeout = (5, 30)
+        self.__quota_lock = Lock()
+        self.__quota_reset = 0.0
         if authenticate_app:
             self.authenticate_app(target_app_auth_scope if target_app_auth_scope is not None else [])
 
@@ -247,50 +276,58 @@ class Twitch:
             if self.app_auth_refresh_callback is not None:
                 self.app_auth_refresh_callback(self.__app_auth_token)
 
-    def __check_request_return(self,
-                               response: requests.Response,
-                               retry_func: Callable,
-                               reply_func_has_data: bool,
-                               url: str,
-                               auth_type: 'AuthType',
-                               required_scope: List[AuthScope],
-                               data: Optional[dict] = None,
-                               retries: int = 1
-                               ) -> requests.Response:
-        if self.auto_refresh_auth and retries > 0:
-            if response.status_code == 401:
-                # unauthorized, lets try to refresh the token once
-                self.__logger.debug('got 401 response -> try to refresh token')
+    def __wait_for_quota(self):
+        # A successful last response is immediately usable. Only the next
+        # request needs to wait, without holding the lock or polling at 100 Hz.
+        with self.__quota_lock:
+            delay = self.__quota_reset - time.monotonic()
+        if delay > 60:
+            raise TwitchRateLimitException(ceil(delay))
+        if delay > 0:
+            time.sleep(delay)
+            # Another response may have extended the cooldown while we waited.
+            with self.__quota_lock:
+                remaining = self.__quota_reset - time.monotonic()
+            if remaining > 0:
+                raise TwitchRateLimitException(ceil(remaining))
+
+    def __helix_request(self, method, url, auth_type, required_scope, data, retries):
+        payload = {} if data is None else {'json': data}
+        send = getattr(requests, method)
+        while True:
+            self.__wait_for_quota()
+            headers = self.__generate_header(auth_type, required_scope)
+            self.__logger.debug('making %s request to %s', method.upper(), url.partition('?')[0])
+            response = send(url, headers=headers, timeout=self.request_timeout, **payload)
+            status = response.status_code
+            if status == 429 or str(response.headers.get('Ratelimit-Remaining')).strip() == '0':
+                delay = _quota_delay(response.headers)
+                if delay:
+                    with self.__quota_lock:
+                        self.__quota_reset = max(self.__quota_reset, time.monotonic() + delay)
+                if status == 429:
+                    raise TwitchRateLimitException(None if delay is None else ceil(delay))
+
+            if status == 401:
+                if not self.auto_refresh_auth or retries <= 0:
+                    raise UnauthorizedException('Unauthorized')
                 self.refresh_used_token()
-                if reply_func_has_data:
-                    return retry_func(url, auth_type, required_scope, data=data, retries=retries - 1)
-                else:
-                    return retry_func(url, auth_type, required_scope, retries=retries - 1)
-            elif response.status_code == 503:
-                # service unavailable, retry exactly once as recommended by twitch documentation
-                self.__logger.debug('got 503 response -> retry once')
-                if reply_func_has_data:
-                    return retry_func(url, auth_type, required_scope, data=data, retries=retries - 1)
-                else:
-                    return retry_func(url, auth_type, required_scope, retries=retries - 1)
-        elif self.auto_refresh_auth and retries <= 0:
-            if response.status_code == 503:
-                raise TwitchBackendException('The Twitch API returns a server error')
-            if response.status_code == 401:
-                msg = response.json().get('message', '')
-                self.__logger.debug(f'got 401 response and can\'t refresh. Message: "{msg}"')
-                raise UnauthorizedException(msg)
-        if response.status_code == 500:
-            raise TwitchBackendException('Internal Server Error')
-        if response.status_code == 400:
-            raise TwitchAPIException('Bad Request')
-        if str(response.headers['Ratelimit-Remaining']) == '0' or response.status_code == 429:
-            self.__logger.warning('reached rate limit, waiting for reset')
-            import time
-            reset = int(response.headers['Ratelimit-Reset'])
-            while int(time.time()) <= reset:
-                time.sleep(0.01)
-        return response
+                retries -= 1
+                continue
+            # A write may already have taken effect when the server reports 503.
+            if status == 503 and method == 'get' and retries > 0:
+                delay = _quota_delay({'Retry-After': response.headers.get('Retry-After', '')})
+                if delay and delay > 60:
+                    raise TwitchBackendException('Twitch API unavailable (503), try again later')
+                if delay:
+                    time.sleep(delay)
+                retries -= 1
+                continue
+            if 500 <= status < 600:
+                raise TwitchBackendException(f'Twitch API server error ({status})')
+            if status == 400:
+                raise TwitchAPIException('Bad Request')
+            return response
 
     def __api_post_request(self,
                            url: str,
@@ -299,20 +336,7 @@ class Twitch:
                            data: Optional[dict] = None,
                            retries: int = 1) -> requests.Response:
         """Make POST request with authorization"""
-        headers = self.__generate_header(auth_type, required_scope)
-        self.__logger.debug(f'making POST request to {url}')
-        if data is None:
-            req = requests.post(url, headers=headers)
-        else:
-            req = requests.post(url, headers=headers, json=data)
-        return self.__check_request_return(req,
-                                           self.__api_post_request,
-                                           True,
-                                           url,
-                                           auth_type,
-                                           required_scope,
-                                           data,
-                                           retries)
+        return self.__helix_request('post', url, auth_type, required_scope, data, retries)
 
     def __api_put_request(self,
                           url: str,
@@ -321,20 +345,7 @@ class Twitch:
                           data: Optional[dict] = None,
                           retries: int = 1) -> requests.Response:
         """Make PUT request with authorization"""
-        headers = self.__generate_header(auth_type, required_scope)
-        self.__logger.debug(f'making PUT request to {url}')
-        if data is None:
-            req = requests.put(url, headers=headers)
-        else:
-            req = requests.put(url, headers=headers, json=data)
-        return self.__check_request_return(req,
-                                           self.__api_put_request,
-                                           True,
-                                           url,
-                                           auth_type,
-                                           required_scope,
-                                           data,
-                                           retries)
+        return self.__helix_request('put', url, auth_type, required_scope, data, retries)
 
     def __api_patch_request(self,
                             url: str,
@@ -343,20 +354,7 @@ class Twitch:
                             data: Optional[dict] = None,
                             retries: int = 1) -> requests.Response:
         """Make PATCH request with authorization"""
-        headers = self.__generate_header(auth_type, required_scope)
-        self.__logger.debug(f'making PATCH request to {url}')
-        if data is None:
-            req = requests.patch(url, headers=headers)
-        else:
-            req = requests.patch(url, headers=headers, json=data)
-        return self.__check_request_return(req,
-                                           self.__api_patch_request,
-                                           True,
-                                           url,
-                                           auth_type,
-                                           required_scope,
-                                           data,
-                                           retries)
+        return self.__helix_request('patch', url, auth_type, required_scope, data, retries)
 
     def __api_delete_request(self,
                              url: str,
@@ -365,37 +363,14 @@ class Twitch:
                              data: Optional[dict] = None,
                              retries: int = 1) -> requests.Response:
         """Make DELETE request with authorization"""
-        headers = self.__generate_header(auth_type, required_scope)
-        self.__logger.debug(f'making DELETE request to {url}')
-        if data is None:
-            req = requests.delete(url, headers=headers)
-        else:
-            req = requests.delete(url, headers=headers, json=data)
-        return self.__check_request_return(req,
-                                           self.__api_delete_request,
-                                           True,
-                                           url,
-                                           auth_type,
-                                           required_scope,
-                                           data,
-                                           retries)
+        return self.__helix_request('delete', url, auth_type, required_scope, data, retries)
 
     def __api_get_request(self, url: str,
                           auth_type: 'AuthType',
                           required_scope: List[AuthScope],
                           retries: int = 1) -> requests.Response:
         """Make GET request with authorization"""
-        headers = self.__generate_header(auth_type, required_scope)
-        self.__logger.debug(f'making GET request to {url}')
-        req = requests.get(url, headers=headers)
-        return self.__check_request_return(req,
-                                           self.__api_get_request,
-                                           False,
-                                           url,
-                                           auth_type,
-                                           required_scope,
-                                           None,
-                                           retries)
+        return self.__helix_request('get', url, auth_type, required_scope, None, retries)
 
     def __generate_app_token(self) -> None:
         if self.app_secret is None:

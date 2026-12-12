@@ -20,6 +20,28 @@ For support please join the [Twitch API discord server](https://discord.gg/tu2Dm
 
 ## Usage
 
+### Helix request handling in this checkout
+
+The client uses a five-second connection timeout and a 30-second read timeout.
+Adjust them on the client with `twitch.request_timeout = (5, 30)`. These limits
+apply to Helix requests. The separate authentication and event clients have
+their own behavior.
+
+When the remaining quota reaches zero, the current result is returned
+immediately. The next request through the same client waits for the reported
+reset. An HTTP 429 raises `TwitchRateLimitException`, a subclass of
+`TwitchAPIException`. Its `retry_after` value is the number of seconds to
+wait, or `None` if no usable delay was reported. A quota wait longer than
+60 seconds raises the same exception so callers can reschedule the work.
+
+A GET that receives HTTP 503 may be retried once, respecting a server delay
+of up to 60 seconds. Writes are never automatically repeated on a 503.
+Check whether a write took effect before submitting it again. The existing
+single retry after an authentication refresh still applies to HTTP 401.
+
+Run the offline tests with `python -m unittest discover -s tests` after
+installing the project requirements.
+
 ### Basic API calls
 
 Setting up a Instance of the Twitch API and get your User ID:

@@ -249,6 +249,14 @@ class TwitchBackendException(TwitchAPIException):
     pass
 
 
+class TwitchRateLimitException(TwitchAPIException):
+    """The Helix quota was exhausted. retry_after is in seconds, or None if unknown."""
+
+    def __init__(self, retry_after=None):
+        self.retry_after = retry_after
+        super().__init__('Twitch API rate limit reached')
+
+
 class PubSubListenTimeoutException(TwitchAPIException):
     """when a a PubSub listen command times out"""
     pass
