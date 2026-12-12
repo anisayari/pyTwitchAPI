@@ -40,30 +40,25 @@ def build_url(url: str, params: dict, remove_none=False, split_lists=False, enum
     :return: URL
     :rtype: str
     """
-    def get_val(val):
-        if not enum_value:
-            return str(val)
-        if isinstance(val, Enum):
-            return str(val.value)
-        return str(val)
-
-    def add_param(res, k, v):
-        if len(res) > 0:
-            res += "&"
-        res += str(k)
-        if v is not None:
-            res += "=" + urllib.parse.quote(get_val(v))
-        return res
-    result = ""
+    parts = []
     for key, value in params.items():
-        if value is None and remove_none:
-            continue
-        if split_lists and isinstance(value, list):
-            for va in value:
-                result = add_param(result, key, va)
-        else:
-            result = add_param(result, key, value)
-    return url + (("?" + result) if len(result) > 0 else "")
+        encoded_key = urllib.parse.quote(str(key), safe='')
+        values = value if split_lists and isinstance(value, list) else [value]
+        for item in values:
+            if item is None:
+                if not remove_none:
+                    parts.append(encoded_key)
+                continue
+            if enum_value and isinstance(item, Enum):
+                item = item.value
+            parts.append(encoded_key + '=' + urllib.parse.quote(str(item), safe=''))
+    if not parts:
+        return url
+    base, marker, fragment = url.partition('#')
+    separator = '&' if '?' in base else '?'
+    if '?' in base and base.endswith(('?', '&')):
+        separator = ''
+    return base + separator + '&'.join(parts) + marker + fragment
 
 
 def get_uuid():
@@ -88,38 +83,21 @@ async def get_json(request: 'Request') -> Union[list, dict, None]:
         return None
 
 
+def _convert_fields(value, fields, convert, selected=False):
+    """Descend into results without treating every string in a list as a target."""
+    if isinstance(value, list):
+        return [_convert_fields(item, fields, convert, selected) for item in value]
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _convert_fields(item, fields, convert, key in fields)
+    elif selected and isinstance(value, str) and not isinstance(value, Enum):
+        return convert(value)
+    return value
+
+
 def make_fields_datetime(data: Union[dict, list], fields: List[str]):
-    """Itterates over dict or list recursivly to replace string fields with datetime
-
-    :param union[dict, list] data: dict or list
-    :param list[str] fields: list of keys to be replaced
-    :rtype: union[dict, list]
-    """
-
-    def make_str_field_datetime(data, fields: list):
-        if isinstance(data, str) and data in fields:
-            if data == '':
-                return None
-            return du_parser.isoparse(data)
-        return data
-
-    def make_dict_field_datetime(data: dict, fields: list) -> dict:
-        fd = data
-        for key, value in data.items():
-            if isinstance(value, str):
-                fd[key] = make_str_field_datetime(value, fields)
-            elif isinstance(value, dict):
-                fd[key] = make_dict_field_datetime(value, fields)
-            elif isinstance(value, list):
-                fd[key] = make_fields_datetime(value, fields)
-        return fd
-
-    if isinstance(data, list):
-        return [make_fields_datetime(d, fields) for d in data]
-    elif isinstance(data, dict):
-        return make_dict_field_datetime(data, fields)
-    else:
-        return make_str_field_datetime(data, fields)
+    """Parse ISO timestamps under the named keys, treating empty dates as absent."""
+    return _convert_fields(data, set(fields), lambda text: du_parser.isoparse(text) if text else None)
 
 
 def build_scope(scopes: List[AuthScope]) -> str:
@@ -144,35 +122,13 @@ def fields_to_enum(data: Union[dict, list],
     :param default: The default value if _enum does not contain the field value
     :rtype: dict or list
     """
-    _enum_vals = [e.value for e in _enum.__members__.values()]
+    def convert(text):
+        try:
+            return _enum(text)
+        except ValueError:
+            return default
 
-    def make_dict_field_enum(data: dict,
-                             fields: List[str],
-                             _enum: Type[Enum],
-                             default: Optional[Enum]) -> Union[dict, Enum, None]:
-        fd = data
-        if isinstance(data, str):
-            if data not in _enum_vals:
-                return default
-            else:
-                return _enum(data)
-        for key, value in data.items():
-            # TODO fix for non string values
-            if isinstance(value, str):
-                if key in fields:
-                    if value not in _enum_vals:
-                        fd[key] = default
-                    else:
-                        fd[key] = _enum(value)
-            elif isinstance(value, dict):
-                fd[key] = make_dict_field_enum(value, fields, _enum, default)
-            elif isinstance(value, list):
-                fd[key] = fields_to_enum(value, fields, _enum, default)
-        return fd
-    if isinstance(data, list):
-        return [make_dict_field_enum(d, fields, _enum, default) for d in data]
-    else:
-        return make_dict_field_enum(data, fields, _enum, default)
+    return _convert_fields(data, set(fields), convert)
 
 
 def make_enum(data: str, _enum: Type[Enum], default: Enum) -> Enum:
